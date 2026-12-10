@@ -46,6 +46,19 @@
     <label for="maxq">Nombre max de questions</label>
     <input id="maxq" type="number" min="1" max="200" step="1" value="60">
   </div>
+  <div class="row">
+    <label for="dmin">Délai avant Suivant — min (s)</label>
+    <input id="dmin" type="number" min="0" max="600" step="1" value="0">
+  </div>
+  <div class="row">
+    <label for="dmax">Délai avant Suivant — max (s)</label>
+    <input id="dmax" type="number" min="0" max="600" step="1" value="0">
+  </div>
+
+  <div class="row">
+    <label for="err">Taux d'erreurs (cible sur la leçon) <span id="errv">0 %</span></label>
+    <input id="err" type="range" min="0" max="100" step="5" value="0">
+  </div>
 
   <button id="auto">▶ Lancer l'auto (vidéos + réponses + submit)</button>
   <button id="stop" disabled>■ Stop</button>
@@ -53,7 +66,7 @@
   <hr>
   <button id="go">Analyser & surligner (manuel)</button>
   <div id="out" aria-live="polite"></div>
-  <small>Auto : lit la question, lance les vidéos, coche les bonnes réponses, clique Suivant/Valider, et recommence jusqu'à la fin.</small>
+  <small>Auto : lit la question, lance les vidéos, coche les bonnes réponses, clique Suivant/Valider, et recommence jusqu'à la fin. Pour les parties chronométrées (ex. textes à trous), mets un délai aléatoire (ex. 30 / 60 s) pour rester crédible.</small>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -5,6 +5,9 @@ chrome.storage.local.get(['key', 'model'], s => {
   $('model').value = s.model || 'gemini-3.5-flash-lite';
 });
 
+// Curseur taux d'erreurs : met à jour le libellé
+$('err').addEventListener('input', () => { $('errv').textContent = $('err').value + ' %'; });
+
 let running = false;
 const log = (msg, append = false) => {
   $('out').textContent = append ? ($('out').textContent + '\n' + msg) : msg;
@@ -125,15 +128,17 @@ async function askAI(tab, key, model, { text, imgSrcs }) {
 }
 
 // ---------- 3. Appliquer : surligner + (optionnel) cocher la vraie case ----------
-async function applyAnswers(tabId, answers, doClick) {
+async function applyAnswers(tabId, answers, doClick, errState = { total: 0, errors: 0, target: 0 }) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
-    args: [answers, doClick],
-    func: (answers, doClick) => {
+    args: [answers, doClick, errState],
+    func: (answers, doClick, errState) => {
       document.querySelectorAll('.qh-hl').forEach(e => { e.classList.remove('qh-hl'); e.style.background = e.style.outline = ''; });
       const norm = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const els = [...document.body.querySelectorAll('*:not(script):not(style)')];
-      const missed = [], hidden = [], checked = [];
+      const missed = [], hidden = [], checked = [], mistakes = [];
+      // Régulateur d'erreurs « sur la leçon » : garde le ratio errors/total proche de la cible, réparti + aléatoire
+      const es = { total: errState.total || 0, errors: errState.errors || 0, target: errState.target || 0 };
 
       const tick = inp => {
         inp.focus?.();
@@ -187,7 +192,19 @@ async function applyAnswers(tabId, answers, doClick) {
         let cand = radios.filter(r => r.t === a);
         if (!cand.length) cand = radios.filter(r => r.t.includes(a) && r.t.length < a.length * 2 + 10);
         let pick = cand.find(r => !usedGroups.has(groupKey(r.i))) || cand[0];
-        if (pick) { usedGroups.add(groupKey(pick.i)); tick(pick.i); checked.push(raw); continue; }
+        if (pick) {
+          const gk = groupKey(pick.i);
+          // HUMANIZE (cible sur la leçon) : fait une erreur si on est "en retard" sur le quota, avec aléa
+          if (es.target > 0) {
+            es.total++;
+            const deficit = es.target * es.total - es.errors;
+            if (deficit > 0 && Math.random() < Math.min(1, deficit)) {
+              const others = radios.filter(r => groupKey(r.i) === gk && r.i !== pick.i);
+              if (others.length) { pick = others[Math.floor(Math.random() * others.length)]; mistakes.push(raw); es.errors++; }
+            }
+          }
+          usedGroups.add(gk); tick(pick.i); checked.push(raw); continue;
+        }
 
         // Cases à cocher (plusieurs bonnes réponses possibles)
         let cc = boxes.filter(r => r.t === a);
@@ -198,7 +215,7 @@ async function applyAnswers(tabId, answers, doClick) {
         if (hits.length) { const e = hits[0]; (e.closest('label,button,[role=radio],[role=checkbox],[role=button],li,a') || e).click(); checked.push(raw); continue; }
         missed.push(raw);
       }
-      return { missed, hidden, checked };
+      return { missed, hidden, checked, mistakes, errState: es };
     },
   });
   return result;
@@ -355,6 +372,10 @@ $('auto').onclick = async () => {
   const doWait = $('wait').checked;
   const speed = Math.max(1, +$('speed').value || 1);
   const maxQ = Math.max(1, +$('maxq').value || 60);
+  const dMin = Math.max(0, +$('dmin').value || 0);
+  const dMax = Math.max(dMin, +$('dmax').value || 0);
+  const errorRate = Math.min(1, Math.max(0, (+$('err').value || 0) / 100));
+  let errState = { total: 0, errors: 0, target: errorRate };
 
   running = true; $('auto').disabled = true; $('stop').disabled = false;
   log('Auto démarré.');
@@ -375,10 +396,22 @@ $('auto').onclick = async () => {
         log('Analyse des réponses…', true);
         await revealTranscript(tab.id);
         const answers = await askAI(tab, key, model, await scrapePage(tab.id));
-        const { missed, checked } = await applyAnswers(tab.id, answers, true);
-        log(`${checked.length}/${answers.length} coché(es)` + (missed.length ? `, ${missed.length} non trouvée(s)` : '') + '.', true);
+        const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
+        if (es) errState = es;
+        log(`${checked.length}/${answers.length} coché(es)`
+          + (mistakes.length ? `, ${mistakes.length} erreur(s) volontaire(s)` : '')
+          + (errorRate > 0 ? ` [cumul ${errState.errors}/${errState.total} ≈ ${Math.round(100 * errState.errors / Math.max(1, errState.total))}%]` : '')
+          + (missed.length ? `, ${missed.length} non trouvée(s)` : '') + '.', true);
         if (!running) break;
         await sleep(600);
+
+        // Délai « humain » aléatoire avant de valider (respecte le temps chronométré)
+        if (dMax > 0) {
+          const wait = Math.round((dMin + Math.random() * (dMax - dMin)));
+          log(`Attente ${wait}s avant validation…`, true);
+          for (let s = 0; s < wait && running; s++) await sleep(1000);
+          if (!running) break;
+        }
 
         // 3) submit / suivant
         const before = await pageSig(tab.id);
