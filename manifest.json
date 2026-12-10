@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Quiz Helper",
+  "version": "1.1",
+  "description": "Analyse la page de QCM active et surligne les réponses proposées par un modèle IA.",
+  "permissions": ["scripting", "storage", "sidePanel"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "popup.html" },
+  "action": { "default_title": "Quiz Helper" }
+}

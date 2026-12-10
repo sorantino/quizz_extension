@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 13px system-ui, sans-serif; margin: 10px; }
+    label { display: block; margin-top: 6px; }
+    input { width: 100%; box-sizing: border-box; }
+    button { margin-top: 10px; width: 100%; padding: 6px; }
+    #out { white-space: pre-wrap; margin-top: 10px; max-height: 400px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <label>Clé API (OpenAI ou Gemini) <input id="key" type="password" autocomplete="off"></label>
+  <label>Modèle <input id="model"></label>
+  <button id="go">Analyser la page</button>
+  <div id="out" aria-live="polite"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
