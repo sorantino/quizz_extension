@@ -2,154 +2,445 @@ const $ = id => document.getElementById(id);
 
 chrome.storage.local.get(['key', 'model'], s => {
   $('key').value = s.key || '';
-  $('model').value = s.model || 'gemini-flash-latest';
+  $('model').value = s.model || 'gemini-3.5-flash-lite';
 });
 
-$('go').onclick = async () => {
-  const key = $('key').value.trim();
-  const model = $('model').value.trim();
-  if (!key) return ($('out').textContent = 'Renseigne ta clé API.');
-  chrome.storage.local.set({ key, model });
-  $('out').textContent = 'Analyse en cours...';
+// Curseur taux d'erreurs : met à jour le libellé
+$('err').addEventListener('input', () => { $('errv').textContent = $('err').value + ' %'; });
 
+let running = false;
+const log = (msg, append = false) => {
+  $('out').textContent = append ? ($('out').textContent + '\n' + msg) : msg;
+  $('out').scrollTop = $('out').scrollHeight;
+};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- 1. Lire la page (texte + transcript + sous-titres + images) ----------
+async function scrapePage(tabId) {
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: async () => {
+      document.querySelectorAll('[data-qh-img]').forEach(e => delete e.dataset.qhImg);
+      const imgs = [...document.images].filter(i => i.naturalWidth >= 40 && i.naturalHeight >= 40).slice(0, 20);
+      const marks = imgs.map((img, i) => {
+        img.dataset.qhImg = i;
+        const s = document.createElement('span');
+        s.textContent = ` [IMAGE ${i}] `;
+        img.before(s);
+        return s;
+      });
+      const extras = [];
+      const seen = new Set();
+      for (const el of document.body.querySelectorAll('*:not(script):not(style):not(noscript):not(template)')) {
+        if (el.checkVisibility() || !el.parentElement?.checkVisibility()) continue;
+        const t = el.textContent.replace(/\s+/g, ' ').trim();
+        if (t.length > 20 && !seen.has(t)) { seen.add(t); extras.push('[Contenu masqué : autre onglet / transcription]\n' + t); }
+      }
+      for (const tr of document.querySelectorAll('track[src]')) {
+        try {
+          const vtt = await (await fetch(tr.src)).text();
+          extras.push('[Sous-titres audio/vidéo]\n' + vtt.replace(/^WEBVTT.*$|^\d+$|^.*-->.*$/gm, '').replace(/\n{2,}/g, '\n').trim());
+        } catch {}
+      }
+      const text = [...extras, document.body.innerText].join('\n\n').slice(0, 30000);
+      marks.forEach(s => s.remove());
+      return { text, imgSrcs: imgs.map(i => i.currentSrc || i.src) };
+    },
+  });
+  return result;
+}
+
+// ---------- 1bis. Révéler le transcript ("Voir le transcript") avant l'analyse ----------
+async function revealTranscript(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const re = /(voir le transcript|transcript|transcription|afficher le texte|voir le texte)/i;
+        let clicked = 0;
+        // Sélecteur exact du lecteur global-exam en priorité
+        for (const b of document.querySelectorAll('[data-testid="transcript-toggle"]')) {
+          if (b.checkVisibility?.()) { try { b.click(); clicked++; } catch {} }
+        }
+        for (const b of document.querySelectorAll('button, a, [role=button], span, div')) {
+          const t = (b.innerText || b.textContent || '').trim();
+          if (t.length < 60 && re.test(t) && b.checkVisibility?.()) {
+            try { b.click(); clicked++; } catch {}
+          }
+        }
+        return clicked;
+      },
+    });
+    if (result) await sleep(800); // laisse le transcript se charger dans le DOM
+    return result;
+  } catch { return 0; }
+}
+
+async function askAI(tab, key, model, { text, imgSrcs }) {
+  const images = [];
+  for (const [i, src] of imgSrcs.entries()) {
+    try {
+      const b = await (await fetch(src, { credentials: 'include' })).blob();
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(b.type)) continue;
+      const data = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
+      images.push({ type: 'text', text: `IMAGE ${i} :` }, { type: 'image_url', image_url: { url: data } });
+    } catch {}
+  }
+  // Screenshot résilient : la page peut ne pas être prête juste après une navigation
+  let shot = null;
+  for (let i = 0; i < 3; i++) {
+    try { shot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 70 }); break; }
+    catch { await sleep(500); }
+  }
+
+  const url = model.startsWith('gemini')
+    ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
+    : 'https://api.openai.com/v1/chat/completions';
+  const userContent = [{ type: 'text', text: 'Texte de la page :\n' + text }];
+  if (shot) userContent.push({ type: 'text', text: 'Capture de la partie visible :' }, { type: 'image_url', image_url: { url: shot } });
+  userContent.push(...images);
+  const req = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+    body: JSON.stringify({
+      model,
+      messages: [
+        {
+          role: 'system',
+          content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Donne UNE réponse pour CHAQUE question visible, dans l\'ordre d\'affichage (question 1, 2, 3...), même si une case est déjà cochée ou si la question semble déjà répondue. S\'il y a 5 questions, renvoie exactement 5 réponses, une par question. Il peut y avoir PLUSIEURS questions numérotées sur la même page (ex: 19, 20, 21...) : réponds à TOUTES, y compris celles hors de la capture (sers-toi du texte fourni). Si une question autorise PLUSIEURS bonnes réponses (cases à cocher), donne toutes ses bonnes réponses. CAS TEXTE À TROUS : si un texte (gauche) contient des blancs numérotés comme ___(1), ___(2)... et que le panneau de droite demande UN seul blanc à la fois (identifié par son numéro entre parenthèses, ex "(2)"), réponds UNIQUEMENT pour le blanc actuellement affiché à droite, en déduisant le bon mot d\'après le texte de gauche ; renvoie alors un tableau d\'une seule réponse. Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Rien d\'autre.',
+        },
+        { role: 'user', content: userContent },
+      ],
+    }),
+  };
+  let r;
+  for (let i = 0; i < 4; i++) {
+    r = await fetch(url, req);
+    if (r.status !== 503 && r.status !== 429) break;
+    if (i < 3) { log(`Serveur surchargé, nouvel essai ${i + 2}/4...`); await sleep(2000 * 2 ** i); }
+  }
+  const body = await r.text();
+  if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + body.slice(0, 500));
+  const content = JSON.parse(body).choices[0].message.content;
+  const m = content.match(/\[[\s\S]*\]/);
+  if (!m) throw new Error('Réponse illisible : ' + content.slice(0, 300));
+  return JSON.parse(m[0]).map(String);
+}
+
+// ---------- 3. Appliquer : surligner + (optionnel) cocher la vraie case ----------
+async function applyAnswers(tabId, answers, doClick, errState = { total: 0, errors: 0, target: 0 }) {
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [answers, doClick, errState],
+    func: (answers, doClick, errState) => {
+      document.querySelectorAll('.qh-hl').forEach(e => { e.classList.remove('qh-hl'); e.style.background = e.style.outline = ''; });
+      const norm = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const els = [...document.body.querySelectorAll('*:not(script):not(style)')];
+      const missed = [], hidden = [], checked = [], mistakes = [];
+      // Régulateur d'erreurs « sur la leçon » : garde le ratio errors/total proche de la cible, réparti + aléatoire
+      const es = { total: errState.total || 0, errors: errState.errors || 0, target: errState.target || 0 };
+
+      const tick = inp => {
+        inp.focus?.();
+        if (!inp.checked) {
+          inp.click();
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      };
+      // Texte du label associé à un input radio/checkbox
+      const labelOf = inp => {
+        if (inp.id) { const l = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`); if (l) return l.textContent; }
+        const l = inp.closest('label'); if (l) return l.textContent;
+        const p = inp.closest('li,[role=radio],[role=checkbox]') || inp.parentElement;
+        return p ? p.textContent : '';
+      };
+      const radios = [...document.querySelectorAll('input[type=radio]')].map(i => ({ i, t: norm(labelOf(i)) }));
+      const boxes = [...document.querySelectorAll('input[type=checkbox]')].map(i => ({ i, t: norm(labelOf(i)) }));
+      const usedGroups = new Set();
+      const groupKey = inp => inp.name || inp;
+
+      // Surligne le(s) élément(s) de texte correspondant (visuel)
+      const highlight = raw => {
+        const a = norm(raw), img = a.match(/^image\s*(\d+)$/);
+        let hits = img ? [...document.querySelectorAll(`[data-qh-img="${img[1]}"]`)] : els.filter(e => norm(e.textContent) === a);
+        if (!hits.length && !img) hits = els.filter(e => { const t = norm(e.textContent); return t.includes(a) && t.length < a.length * 2 + 10; });
+        hits = hits.filter(e => !hits.some(o => o !== e && e.contains(o)));
+        if (hits.length && !hits.some(e => e.checkVisibility())) hidden.push(raw);
+        hits.forEach(e => { e.classList.add('qh-hl'); e.style.background = 'yellow'; e.style.outline = '2px solid orange'; });
+        return hits;
+      };
+
+      for (const raw of answers) {
+        const a = norm(raw); if (!a) continue;
+        const hits = highlight(raw);
+        if (!doClick) { if (!hits.length) missed.push(raw); continue; }
+
+        const img = a.match(/^image\s*(\d+)$/);
+        if (img) {
+          const imgEl = document.querySelector(`[data-qh-img="${img[1]}"]`);
+          let inp = null, p = imgEl;
+          for (let k = 0; k < 6 && p; k++) { inp = p.querySelector?.('input[type=radio],input[type=checkbox]'); if (inp) break; p = p.parentElement; }
+          if (inp) { tick(inp); checked.push(raw); }
+          else if (imgEl) { (imgEl.closest('label,button,li,[role=radio]') || imgEl).click(); checked.push(raw); }
+          else missed.push(raw);
+          continue;
+        }
+
+        // Radios : coche le meilleur match de label dans un groupe PAS encore utilisé
+        // (préserve l'ordre des questions, évite de sauter les dernières quand un mot se répète)
+        let cand = radios.filter(r => r.t === a);
+        if (!cand.length) cand = radios.filter(r => r.t.includes(a) && r.t.length < a.length * 2 + 10);
+        let pick = cand.find(r => !usedGroups.has(groupKey(r.i))) || cand[0];
+        if (pick) {
+          const gk = groupKey(pick.i);
+          // HUMANIZE (cible sur la leçon) : fait une erreur si on est "en retard" sur le quota, avec aléa
+          if (es.target > 0) {
+            es.total++;
+            const deficit = es.target * es.total - es.errors;
+            if (deficit > 0 && Math.random() < Math.min(1, deficit)) {
+              const others = radios.filter(r => groupKey(r.i) === gk && r.i !== pick.i);
+              if (others.length) { pick = others[Math.floor(Math.random() * others.length)]; mistakes.push(raw); es.errors++; }
+            }
+          }
+          usedGroups.add(gk); tick(pick.i); checked.push(raw); continue;
+        }
+
+        // Cases à cocher (plusieurs bonnes réponses possibles)
+        let cc = boxes.filter(r => r.t === a);
+        if (!cc.length) cc = boxes.filter(r => r.t.includes(a) && r.t.length < a.length * 2 + 10);
+        if (cc.length) { cc.forEach(r => tick(r.i)); checked.push(raw); continue; }
+
+        // QCM sans input (div/li cliquables)
+        if (hits.length) { const e = hits[0]; (e.closest('label,button,[role=radio],[role=checkbox],[role=button],li,a') || e).click(); checked.push(raw); continue; }
+        missed.push(raw);
+      }
+      return { missed, hidden, checked, mistakes, errState: es };
+    },
+  });
+  return result;
+}
+
+// ---------- 4. Lancer les vidéos et attendre la fin ----------
+async function playAndWaitVideos(tabId, speed, doWait) {
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [speed, doWait],
+    func: async (speed, doWait) => {
+      // a) Médias natifs <video>/<audio>
+      const native = [...document.querySelectorAll('video, audio')].filter(v => v.src || v.currentSrc || v.querySelector('source'));
+      // b) Lecteur custom (global-exam) : bouton play + <progress>
+      const customBtns = [...document.querySelectorAll('[data-testid="media-play"]')];
+
+      // Mute du lecteur custom si possible (le bouton volume dit "Couper le son" quand le son est actif)
+      for (const vb of document.querySelectorAll('[data-testid="media-volume"]')) {
+        if (/couper le son/i.test(vb.getAttribute('aria-label') || '')) { try { vb.click(); } catch {} }
+      }
+      // Démarrage natif
+      for (const v of native) { try { v.muted = true; v.playbackRate = Math.max(1, speed || 1); await v.play(); } catch {} }
+      // Démarrage custom
+      for (const b of customBtns) { if (b.getAttribute('data-playing') !== 'true') { try { b.click(); } catch {} } }
+
+      const total = native.length + customBtns.length;
+      if (!total) return { count: 0, waited: false, stalled: false };
+      if (!doWait) return { count: total, waited: false, stalled: false };
+
+      // Retrouve la <progress> associée à un bouton play custom
+      const progFor = btn => { let c = btn; for (let k = 0; k < 7 && c; k++) { c = c.parentElement; const p = c?.querySelector('progress'); if (p) return p; } return null; };
+
+      const waiters = [];
+      // Attente des médias natifs
+      for (const v of native) {
+        waiters.push(new Promise(res => {
+          if (v.ended || (v.duration && v.currentTime >= v.duration - 0.6)) return res({});
+          const done = () => { clearInterval(iv); res({}); };
+          v.addEventListener('ended', done, { once: true });
+          const iv = setInterval(() => {
+            if (v.paused && !v.ended) v.play().catch(() => {});
+            if (v.ended || (v.duration && v.currentTime >= v.duration - 0.6)) done();
+          }, 1000);
+        }));
+      }
+      // Attente du lecteur custom via la barre de progression
+      for (const b of customBtns) {
+        waiters.push(new Promise(res => {
+          const prog = progFor(b);
+          let hasPlayed = false, stalls = 0;
+          const iv = setInterval(() => {
+            if (b.getAttribute('data-playing') === 'true') hasPlayed = true;
+            const val = prog ? +prog.value : 0, mx = prog ? +prog.max : 0;
+            if (mx > 0 && val >= mx - 1) { clearInterval(iv); res({}); return; }
+            if (!hasPlayed) {
+              try { if (b.getAttribute('data-playing') !== 'true') b.click(); } catch {}
+              if (++stalls > 8) { clearInterval(iv); res({ stalled: true }); } // ~8s sans démarrer
+            }
+          }, 1000);
+        }));
+      }
+      const results = await Promise.all(waiters);
+      const stalled = results.some(r => r && r.stalled);
+      return { count: total, waited: true, stalled };
+    },
+  });
+  return result;
+}
+
+// ---------- 5. Trouver et cliquer Suivant / Valider / Submit ----------
+async function clickNext(tabId) {
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      const sig = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 400) + '|' + location.href;
+      const finishedWords = /(résultat|score|terminé|termine|félicitation|felicitation|votre note|quiz complété|fin du quiz|completed|your score)/i;
+      const finished = finishedWords.test(document.body.innerText || '');
+
+      const re = /\b(valider|soumettre|envoyer|suivant|continuer|question suivante|submit|next|continue|finish|terminer|démarrer|demarrer|commencer|start)\b/i;
+      const skipRe = /\b(passer|skip|ignorer|pass)\b/i;
+      const cands = [...document.querySelectorAll('button, input[type=submit], input[type=button], a[role=button], [role=button]')]
+        .filter(b => {
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+          if (!b.checkVisibility?.()) return false;
+          const label = (b.innerText || b.value || b.getAttribute('aria-label') || b.title || '').trim();
+          // Ne jamais cliquer "Passer" (saute la question sans compter la réponse)
+          return re.test(label) && !skipRe.test(label);
+        });
+      // Préfère "valider/submit" avant "suivant" si les deux existent sur l'écran
+      const pick = cands.sort((a, b) => {
+        const score = x => /valider|soumettre|envoyer|submit|finish|terminer/i.test((x.innerText || x.value || '')) ? 0 : 1;
+        return score(a) - score(b);
+      })[0];
+      if (!pick) return { clicked: false, finished, sig, label: null };
+      const label = (pick.innerText || pick.value || '').trim();
+      pick.scrollIntoView({ block: 'center' });
+      pick.click();
+      return { clicked: true, finished, sig, label };
+    },
+  });
+  return result;
+}
+
+async function pageSig(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const t = (document.body.innerText || '');
+        // Hash du texte COMPLET : distingue blanc 2 vs blanc 3 d'un même texte à trous
+        let h = 0; for (let i = 0; i < t.length; i++) { h = (h * 31 + t.charCodeAt(i)) | 0; }
+        const ind = document.querySelector('[data-testid="page-indicator"]')?.getAttribute('aria-label') || '';
+        return location.href + '|' + h + '|' + t.length + '|' + ind;
+      },
+    });
+    return result;
+  } catch { return ''; }
+}
+
+async function waitForChange(tabId, oldSig, timeout = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    await sleep(700);
+    const s = await pageSig(tabId);
+    if (s && s !== oldSig) { await sleep(600); return true; }
+  }
+  return false;
+}
+
+// ---------- Mode manuel : analyser + surligner ----------
+$('go').onclick = async () => {
+  const key = $('key').value.trim(), model = $('model').value.trim();
+  if (!key) return log('Renseigne ta clé API.');
+  chrome.storage.local.set({ key, model });
+  log('Analyse en cours...');
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    // shortcut: main frame text only (cross-origin iframes not read), the screenshot covers what is visible
-    const [{ result: { text, imgSrcs } }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: async () => {
-        // Number content images and drop a temporary "[IMAGE n]" marker next to each,
-        // so the model knows where every image sits relative to the questions
-        document.querySelectorAll('[data-qh-img]').forEach(e => delete e.dataset.qhImg);
-        const imgs = [...document.images].filter(i => i.naturalWidth >= 40 && i.naturalHeight >= 40).slice(0, 20);
-        const marks = imgs.map((img, i) => {
-          img.dataset.qhImg = i;
-          const s = document.createElement('span');
-          s.textContent = ` [IMAGE ${i}] `;
-          img.before(s);
-          return s;
-        });
-        const extras = [];
-        const seen = new Set();
-        // innerText skips hidden content (inactive tabs, collapsed transcripts...):
-        // take each top-most hidden block, i.e. hidden element whose parent is visible
-        for (const el of document.body.querySelectorAll('*:not(script):not(style):not(noscript):not(template)')) {
-          if (el.checkVisibility() || !el.parentElement?.checkVisibility()) continue;
-          const t = el.textContent.replace(/\s+/g, ' ').trim();
-          if (t.length > 20 && !seen.has(t)) { seen.add(t); extras.push('[Contenu masqué : autre onglet / transcription]\n' + t); }
-        }
-        // Subtitles of <audio>/<video> (.vtt files)
-        for (const tr of document.querySelectorAll('track[src]')) {
-          try {
-            const vtt = await (await fetch(tr.src)).text();
-            extras.push('[Sous-titres audio/vidéo]\n' + vtt.replace(/^WEBVTT.*$|^\d+$|^.*-->.*$/gm, '').replace(/\n{2,}/g, '\n').trim());
-          } catch {}
-        }
-        // Transcripts first so the 30k cut does not drop them on long pages
-        const text = [...extras, document.body.innerText].join('\n\n').slice(0, 30000);
-        marks.forEach(s => s.remove());
-        return { text, imgSrcs: imgs.map(i => i.currentSrc || i.src) };
-      },
-    });
-    // Fetch images from the extension (host_permissions bypass CORS), as data URLs
-    const images = [];
-    for (const [i, src] of imgSrcs.entries()) {
-      try {
-        const b = await (await fetch(src, { credentials: 'include' })).blob();
-        // SVG/GIF etc. can make the whole request fail: send only safe formats
-        if (!['image/png', 'image/jpeg', 'image/webp'].includes(b.type)) continue;
-        const data = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
-        images.push({ type: 'text', text: `IMAGE ${i} :` }, { type: 'image_url', image_url: { url: data } });
-      } catch {}
-    }
-    // Screenshot of the visible area: covers images, formulas, canvas
-    const shot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 70 });
+    await revealTranscript(tab.id);
+    const answers = await askAI(tab, key, model, await scrapePage(tab.id));
+    const { missed, hidden } = await applyAnswers(tab.id, answers, false);
+    log(`${answers.length - missed.length}/${answers.length} réponse(s) surlignée(s).`
+      + (hidden.length ? '\nMasquées (ouvre l\'onglet/bloc) :\n- ' + hidden.join('\n- ') : '')
+      + (missed.length ? '\nNon trouvées :\n- ' + missed.join('\n- ') : ''));
+  } catch (e) { log('Erreur : ' + e.message); }
+};
 
-    // Gemini exposes an OpenAI-compatible endpoint: same request body, different URL
-    const url = model.startsWith('gemini')
-      ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
-    const req = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-      body: JSON.stringify({
-        model,
-        messages: [
-          {
-            role: 'system',
-            content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Il peut y avoir plusieurs questions : donne les bonnes réponses de toutes. Rien d\'autre.',
-          },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: 'Texte de la page :\n' + text },
-              { type: 'text', text: 'Capture de la partie visible :' },
-              { type: 'image_url', image_url: { url: shot } },
-              ...images,
-            ],
-          },
-        ],
-      }),
-    };
-    // Retry on overload (503) / rate limit (429): 4 attempts, waits 2s, 4s, 8s
-    let r;
-    for (let i = 0; i < 4; i++) {
-      r = await fetch(url, req);
-      if (r.status !== 503 && r.status !== 429) break;
-      if (i < 3) {
-        $('out').textContent = `Serveur surchargé, nouvel essai ${i + 2}/4...`;
-        await new Promise(res => setTimeout(res, 2000 * 2 ** i));
+// ---------- Mode auto : boucle complète ----------
+$('stop').onclick = () => { running = false; log('Arrêt demandé…', true); };
+
+$('auto').onclick = async () => {
+  const key = $('key').value.trim(), model = $('model').value.trim();
+  if (!key) return log('Renseigne ta clé API.');
+  chrome.storage.local.set({ key, model });
+  const doWait = $('wait').checked;
+  const speed = Math.max(1, +$('speed').value || 1);
+  const maxQ = Math.max(1, +$('maxq').value || 60);
+  const dMin = Math.max(0, +$('dmin').value || 0);
+  const dMax = Math.max(dMin, +$('dmax').value || 0);
+  const errorRate = Math.min(1, Math.max(0, (+$('err').value || 0) / 100));
+  let errState = { total: 0, errors: 0, target: errorRate };
+
+  running = true; $('auto').disabled = true; $('stop').disabled = false;
+  log('Auto démarré.');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    let errStreak = 0, stuckStreak = 0;
+    for (let q = 1; q <= maxQ && running; q++) {
+      const startSig = await pageSig(tab.id);
+      try {
+        log(`\n── Étape ${q} ──`, true);
+
+        // 1) vidéos / audio
+        const v = await playAndWaitVideos(tab.id, speed, doWait);
+        if (v.count) log(v.stalled ? `⚠ Média non démarré — clique Play une fois à la main.` : (v.waited ? `Média terminé (${v.count}).` : `${v.count} média(s) lancé(s).`), true);
+        if (!running) break;
+
+        // 2) réponses
+        log('Analyse des réponses…', true);
+        await revealTranscript(tab.id);
+        const answers = await askAI(tab, key, model, await scrapePage(tab.id));
+        const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
+        if (es) errState = es;
+        log(`${checked.length}/${answers.length} coché(es)`
+          + (mistakes.length ? `, ${mistakes.length} erreur(s) volontaire(s)` : '')
+          + (errorRate > 0 ? ` [cumul ${errState.errors}/${errState.total} ≈ ${Math.round(100 * errState.errors / Math.max(1, errState.total))}%]` : '')
+          + (missed.length ? `, ${missed.length} non trouvée(s)` : '') + '.', true);
+        if (!running) break;
+        await sleep(600);
+
+        // Délai « humain » aléatoire avant de valider (respecte le temps chronométré)
+        if (dMax > 0) {
+          const wait = Math.round((dMin + Math.random() * (dMax - dMin)));
+          log(`Attente ${wait}s avant validation…`, true);
+          for (let s = 0; s < wait && running; s++) await sleep(1000);
+          if (!running) break;
+        }
+
+        // 3) submit / suivant
+        const before = await pageSig(tab.id);
+        const nx = await clickNext(tab.id);
+        if (!nx.clicked) { log(nx.finished ? 'Fin détectée (page de résultats). ✅' : 'Aucun bouton Suivant/Valider trouvé — arrêt.', true); break; }
+        log(`Clic « ${nx.label} ».`, true);
+        if (nx.finished) { log('Quiz terminé. ✅', true); break; }
+
+        // 4) attendre la question suivante (best-effort : on ne casse PAS la boucle si incertain)
+        await waitForChange(tab.id, before);
+        await sleep(400);
+        errStreak = 0;
+
+        // Détection d'enlisement : même page 2 fois de suite malgré le clic → on arrête
+        const endSig = await pageSig(tab.id);
+        if (endSig && endSig === startSig) { if (++stuckStreak >= 2) { log('Page bloquée (pas d\'avancement) — arrêt.', true); break; } }
+        else stuckStreak = 0;
+      } catch (e) {
+        // Une étape qui plante (ex: page pas prête) ne tue plus la boucle
+        log('⚠ ' + e.message + ' — on réessaie…', true);
+        if (++errStreak >= 3) { log('Trop d\'erreurs de suite — arrêt.', true); break; }
+        await sleep(1500);
+        q--; // retente la même étape
       }
     }
-    // Raw text first: Gemini errors can be an array or non-JSON
-    const body = await r.text();
-    if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + body.slice(0, 500));
-    const j = JSON.parse(body);
-    const content = j.choices[0].message.content;
-    const m = content.match(/\[[\s\S]*\]/);
-    if (!m) throw new Error('Réponse illisible : ' + content.slice(0, 300));
-    const answers = JSON.parse(m[0]).map(String);
-
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      args: [answers],
-      func: answers => {
-        // Clear highlights from a previous run
-        document.querySelectorAll('.qh-hl').forEach(e => {
-          e.classList.remove('qh-hl');
-          e.style.background = e.style.outline = '';
-        });
-        const norm = s => s.toLowerCase().replace(/\s+/g, ' ').trim();
-        const els = [...document.body.querySelectorAll('*:not(script):not(style)')];
-        const missed = [], hidden = [];
-        for (const raw of answers) {
-          const a = norm(raw);
-          if (!a) continue;
-          const img = a.match(/^image\s*(\d+)$/);
-          let hits = img
-            ? [...document.querySelectorAll(`[data-qh-img="${img[1]}"]`)]
-            : els.filter(e => norm(e.textContent) === a);
-          // Fallback: element containing the answer with little extra text (e.g. "B. Paris")
-          if (!hits.length && !img) hits = els.filter(e => { const t = norm(e.textContent); return t.includes(a) && t.length < a.length * 2 + 10; });
-          // Keep the deepest elements only
-          hits = hits.filter(e => !hits.some(o => o !== e && e.contains(o)));
-          if (!hits.length) { missed.push(raw); continue; }
-          // Highlight in an inactive tab is invisible: tell the user
-          if (!hits.some(e => e.checkVisibility())) hidden.push(raw);
-          hits.forEach(e => {
-            e.classList.add('qh-hl');
-            e.style.background = 'yellow';
-            e.style.outline = '2px solid orange';
-          });
-        }
-        return { missed, hidden };
-      },
-    });
-    const { missed, hidden } = result;
-    $('out').textContent = `${answers.length - missed.length}/${answers.length} réponse(s) surlignée(s).`
-      + (hidden.length ? '\nSurlignées dans un onglet/bloc masqué (ouvre-le pour les voir) :\n- ' + hidden.join('\n- ') : '')
-      + (missed.length ? '\nNon trouvées sur la page :\n- ' + missed.join('\n- ') : '');
+    if (running) log('\nBoucle terminée.', true);
   } catch (e) {
-    $('out').textContent = 'Erreur : ' + e.message;
+    log('Erreur : ' + e.message, true);
+  } finally {
+    running = false; $('auto').disabled = false; $('stop').disabled = true;
   }
 };
