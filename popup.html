@@ -2,71 +2,124 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <style>
-    body { font: 13px system-ui, sans-serif; margin: 10px; }
-    label { display: block; margin-top: 6px; }
-    input[type=text], input[type=password] { width: 100%; box-sizing: border-box; }
-    .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
-    .row label { margin: 0; flex: 1; }
-    .row input[type=number] { width: 60px; }
-    button { margin-top: 10px; width: 100%; padding: 7px; cursor: pointer; }
-    #stop { background: #c0392b; color: #fff; border: none; border-radius: 4px; }
-    #auto { background: #27ae60; color: #fff; border: none; border-radius: 4px; }
-    #out { white-space: pre-wrap; margin-top: 10px; max-height: 360px; overflow: auto; }
-    hr { margin: 12px 0; border: none; border-top: 1px solid #ddd; }
-    small { color: #666; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quiz Helper</title>
+  <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <label>Clé API (OpenAI ou Gemini) <input id="key" type="password" autocomplete="off"></label>
-  <label>Modèle
-    <input id="model" type="text" list="models" placeholder="gemini-3.5-flash-lite">
-    <datalist id="models">
-      <option value="gemini-3.5-flash-lite"></option>
-      <option value="gemini-flash-latest"></option>
-      <option value="gemini-2.5-flash"></option>
-      <option value="gemini-2.5-pro"></option>
-      <option value="gemini-2.0-flash"></option>
-      <option value="gpt-4o-mini"></option>
-      <option value="gpt-4o"></option>
-      <option value="gpt-4.1-mini"></option>
-      <option value="gpt-4.1"></option>
-    </datalist>
-  </label>
+<div class="app" id="app">
 
-  <div class="row">
-    <label for="wait">Attendre la fin des vidéos</label>
-    <input id="wait" type="checkbox" checked>
-  </div>
-  <div class="row">
-    <label for="speed">Vitesse de lecture vidéo</label>
-    <input id="speed" type="number" min="1" max="16" step="1" value="1">
-  </div>
-  <div class="row">
-    <label for="maxq">Nombre max de questions</label>
-    <input id="maxq" type="number" min="1" max="200" step="1" value="60">
-  </div>
-  <div class="row">
-    <label for="dmin">Délai avant Suivant — min (s)</label>
-    <input id="dmin" type="number" min="0" max="600" step="1" value="0">
-  </div>
-  <div class="row">
-    <label for="dmax">Délai avant Suivant — max (s)</label>
-    <input id="dmax" type="number" min="0" max="600" step="1" value="0">
-  </div>
+  <header class="hd">
+    <button id="openSettings" class="lockable" aria-label="Réglages" title="Réglages">
+      <svg class="i" viewBox="0 0 24 24"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+    </button>
+  </header>
 
-  <div class="row">
-    <label for="err">Taux d'erreurs (cible sur la leçon) <span id="errv">0 %</span></label>
-    <input id="err" type="range" min="0" max="100" step="5" value="0">
-  </div>
+  <main class="stk" id="stk">
+    <div class="ob" id="orb">
+      <div class="ring" id="ring"></div>
+      <div class="well"></div>
+      <div class="glass"><canvas id="orbGl"></canvas>
+        <div class="lbl"><div><b id="qNum">0</b><small id="qSub">QUESTION</small></div></div>
+      </div>
+    </div>
 
-  <button id="auto">▶ Lancer l'auto (vidéos + réponses + submit)</button>
-  <button id="stop" disabled>■ Stop</button>
+    <div class="pill" role="status" aria-live="polite"><i class="led" id="pillLed"></i><span id="pillTxt">Prêt</span></div>
 
-  <hr>
-  <button id="go">Analyser & surligner (manuel)</button>
-  <div id="out" aria-live="polite"></div>
-  <small>Auto : lit la question, lance les vidéos, coche les bonnes réponses, clique Suivant/Valider, et recommence jusqu'à la fin. Pour les parties chronométrées (ex. textes à trous), mets un délai aléatoire (ex. 30 / 60 s) pour rester crédible.</small>
-  <script src="popup.js"></script>
+    <div class="ctl">
+      <button class="bt side sel lockable" id="mode" role="switch" aria-checked="true" aria-label="Mode : Auto (cliquer pour passer en Manuel)" title="Choisir le mode">
+        <span class="sl l"><i class="led" id="ledMan"></i>Manuel</span>
+        <span class="sl r">Auto<i class="led on" id="ledAuto"></i></span>
+        <span class="rot"><i></i></span>
+        <span class="cap">Mode</span>
+      </button>
+
+      <button class="bt main" id="go" title="Lancer le mode choisi">
+        <span class="big">
+          <svg class="i f" id="icPlay" viewBox="0 0 24 24" style="--is:24px"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+          <svg class="i f" id="icStop" viewBox="0 0 24 24" style="--is:20px;display:none"><rect width="14" height="14" x="5" y="5" rx="2"/></svg>
+        </span>
+        <span class="cap" id="goLbl">Lancer</span>
+      </button>
+
+      <button class="bt side" id="openDetails" title="Journal du run">
+        <span class="mb"><svg class="i" viewBox="0 0 24 24" style="--is:18px"><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/></svg></span>
+        <span class="cap">Détails</span>
+      </button>
+    </div>
+  </main>
+
+  <section class="hm lockable" aria-label="Humanizer">
+    <div class="mh">
+      <span class="cap">Humanizer</span>
+      <button class="hs" id="human" role="switch" aria-checked="false" aria-label="Humanizer"><span class="tr"><i></i></span><span class="st" id="humanSt">OFF</span></button>
+    </div>
+    <div class="hb">
+      <div class="kc">
+        <div class="kn" id="errKnob" role="slider" tabindex="0" aria-label="Taux d'erreurs volontaires" aria-valuemin="0" aria-valuemax="100" style="--s:54px">
+          <img src="assets/knob-alu.png" alt="" draggable="false"><span class="ind"></span>
+        </div>
+        <span class="cap">Erreurs</span>
+        <span class="num" id="errVal">10 %</span>
+      </div>
+      <div class="pz">
+        <div class="pz-h"><span class="cap">Pause</span><span class="num" id="delayVal">30 s – 1 min</span></div>
+        <div class="rail" id="rail">
+          <span class="fill"></span>
+          <span class="rc a" id="rcMin" role="slider" tabindex="0" aria-label="Pause minimum avant Suivant (secondes)" aria-valuemin="0" aria-valuemax="180"></span>
+          <span class="rc b" id="rcMax" role="slider" tabindex="0" aria-label="Pause maximum avant Suivant (secondes)" aria-valuemin="0" aria-valuemax="180"></span>
+        </div>
+        <div class="scale"><span>0</span><span>1 min</span><span>2 min</span><span>3 min</span></div>
+      </div>
+      <div class="prw">
+        <div class="brk"></div>
+        <div class="pres" id="presets">
+          <button class="pk" data-min="0" data-max="0"><i class="led"></i>Off</button>
+          <button class="pk" data-min="5" data-max="15"><i class="led"></i>Rapide</button>
+          <button class="pk" data-min="30" data-max="60"><i class="led"></i>Normal</button>
+          <button class="pk" data-min="60" data-max="120"><i class="led"></i>Lent</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="scrim" id="scrim"></div>
+
+  <section class="sheet det" id="sheetDet" aria-label="Détails">
+    <div class="sh-h"><b>Détails</b>
+      <button data-close aria-label="Fermer"><svg class="i" viewBox="0 0 24 24" style="--is:14px"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+    <div class="sh-sum">
+      <div><small>Cochées</small><span id="sumChecked">0</span></div>
+      <div><small>Erreurs vol.</small><span id="sumErr">0</span></div>
+      <div><small>Temps</small><span id="sumTime">00:00</span></div>
+    </div>
+    <div id="out" aria-live="polite"></div>
+  </section>
+
+  <section class="sheet set" id="sheetSet" aria-label="Réglages">
+    <div class="sh-h"><b>Réglages</b>
+      <button data-close aria-label="Fermer"><svg class="i" viewBox="0 0 24 24" style="--is:14px"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+    <p class="set-lock">Réglages verrouillés pendant l’exécution.</p>
+    <label class="sh-f"><span>Clé API</span><input id="key" type="password" autocomplete="off" placeholder="OpenAI ou Gemini"></label>
+    <label class="sh-f"><span>Modèle</span>
+      <input id="model" type="text" list="models" placeholder="gemini-3.5-flash-lite">
+      <datalist id="models">
+        <option value="gemini-3.5-flash-lite"></option>
+        <option value="gemini-flash-latest"></option>
+        <option value="gemini-2.5-flash"></option>
+        <option value="gemini-2.5-pro"></option>
+        <option value="gemini-2.0-flash"></option>
+        <option value="gpt-4o-mini"></option>
+        <option value="gpt-4o"></option>
+        <option value="gpt-4.1-mini"></option>
+        <option value="gpt-4.1"></option>
+      </datalist>
+    </label>
+    <div class="sh-f"><span>Attendre la fin des vidéos</span><button class="tog" id="wait" role="switch" aria-checked="true" aria-label="Attendre la fin des vidéos"></button></div>
+    <label class="sh-f"><span>Questions max</span><input id="maxq" type="number" min="1" max="200" step="1" value="60"></label>
+  </section>
+</div>
+<script src="ui.js"></script>
+<script src="popup.js"></script>
 </body>
 </html>
