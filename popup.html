@@ -5,16 +5,55 @@
   <style>
     body { font: 13px system-ui, sans-serif; margin: 10px; }
     label { display: block; margin-top: 6px; }
-    input { width: 100%; box-sizing: border-box; }
-    button { margin-top: 10px; width: 100%; padding: 6px; }
-    #out { white-space: pre-wrap; margin-top: 10px; max-height: 400px; overflow: auto; }
+    input[type=text], input[type=password] { width: 100%; box-sizing: border-box; }
+    .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+    .row label { margin: 0; flex: 1; }
+    .row input[type=number] { width: 60px; }
+    button { margin-top: 10px; width: 100%; padding: 7px; cursor: pointer; }
+    #stop { background: #c0392b; color: #fff; border: none; border-radius: 4px; }
+    #auto { background: #27ae60; color: #fff; border: none; border-radius: 4px; }
+    #out { white-space: pre-wrap; margin-top: 10px; max-height: 360px; overflow: auto; }
+    hr { margin: 12px 0; border: none; border-top: 1px solid #ddd; }
+    small { color: #666; }
   </style>
 </head>
 <body>
   <label>Clé API (OpenAI ou Gemini) <input id="key" type="password" autocomplete="off"></label>
-  <label>Modèle <input id="model"></label>
-  <button id="go">Analyser la page</button>
+  <label>Modèle
+    <input id="model" type="text" list="models" placeholder="gemini-3.5-flash-lite">
+    <datalist id="models">
+      <option value="gemini-3.5-flash-lite"></option>
+      <option value="gemini-flash-latest"></option>
+      <option value="gemini-2.5-flash"></option>
+      <option value="gemini-2.5-pro"></option>
+      <option value="gemini-2.0-flash"></option>
+      <option value="gpt-4o-mini"></option>
+      <option value="gpt-4o"></option>
+      <option value="gpt-4.1-mini"></option>
+      <option value="gpt-4.1"></option>
+    </datalist>
+  </label>
+
+  <div class="row">
+    <label for="wait">Attendre la fin des vidéos</label>
+    <input id="wait" type="checkbox" checked>
+  </div>
+  <div class="row">
+    <label for="speed">Vitesse de lecture vidéo</label>
+    <input id="speed" type="number" min="1" max="16" step="1" value="1">
+  </div>
+  <div class="row">
+    <label for="maxq">Nombre max de questions</label>
+    <input id="maxq" type="number" min="1" max="200" step="1" value="60">
+  </div>
+
+  <button id="auto">▶ Lancer l'auto (vidéos + réponses + submit)</button>
+  <button id="stop" disabled>■ Stop</button>
+
+  <hr>
+  <button id="go">Analyser & surligner (manuel)</button>
   <div id="out" aria-live="polite"></div>
+  <small>Auto : lit la question, lance les vidéos, coche les bonnes réponses, clique Suivant/Valider, et recommence jusqu'à la fin.</small>
   <script src="popup.js"></script>
 </body>
 </html>
