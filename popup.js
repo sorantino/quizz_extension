@@ -1,13 +1,5 @@
 const $ = id => document.getElementById(id);
 
-chrome.storage.local.get(['key', 'model'], s => {
-  $('key').value = s.key || '';
-  $('model').value = s.model || 'gemini-3.5-flash-lite';
-});
-
-// Curseur taux d'erreurs : met à jour le libellé
-$('err').addEventListener('input', () => { $('errv').textContent = $('err').value + ' %'; });
-
 let running = false;
 const log = (msg, append = false) => {
   $('out').textContent = append ? ($('out').textContent + '\n' + msg) : msg;
@@ -222,11 +214,11 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
 }
 
 // ---------- 4. Lancer les vidéos et attendre la fin ----------
-async function playAndWaitVideos(tabId, speed, doWait) {
+async function playAndWaitVideos(tabId, doWait) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
-    args: [speed, doWait],
-    func: async (speed, doWait) => {
+    args: [doWait],
+    func: async (doWait) => {
       // a) Médias natifs <video>/<audio>
       const native = [...document.querySelectorAll('video, audio')].filter(v => v.src || v.currentSrc || v.querySelector('source'));
       // b) Lecteur custom (global-exam) : bouton play + <progress>
@@ -237,7 +229,7 @@ async function playAndWaitVideos(tabId, speed, doWait) {
         if (/couper le son/i.test(vb.getAttribute('aria-label') || '')) { try { vb.click(); } catch {} }
       }
       // Démarrage natif
-      for (const v of native) { try { v.muted = true; v.playbackRate = Math.max(1, speed || 1); await v.play(); } catch {} }
+      for (const v of native) { try { v.muted = true; await v.play(); } catch {} }
       // Démarrage custom
       for (const b of customBtns) { if (b.getAttribute('data-playing') !== 'true') { try { b.click(); } catch {} } }
 
@@ -319,6 +311,23 @@ async function clickNext(tabId) {
   return result;
 }
 
+// Indicateur de progression du quiz (« 3 / 12 », « Question 3 sur 12 »…) : donne le vrai total si la page l'affiche
+async function readIndicator(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const el = document.querySelector('[data-testid="page-indicator"]');
+        if (!el) return null;
+        const txt = (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '');
+        const m = txt.match(/(\d+)\s*(?:\/|sur|of|de)\s*(\d+)/i);
+        return m ? { cur: +m[1], total: +m[2], raw: txt.trim().slice(0, 80) } : { cur: null, total: null, raw: txt.trim().slice(0, 80) };
+      },
+    });
+    return result && result.total && result.cur <= result.total ? result : null;
+  } catch { return null; }
+}
+
 async function pageSig(tabId) {
   try {
     const [{ result }] = await chrome.scripting.executeScript({
@@ -346,38 +355,49 @@ async function waitForChange(tabId, oldSig, timeout = 15000) {
 }
 
 // ---------- Mode manuel : analyser + surligner ----------
-$('go').onclick = async () => {
-  const key = $('key').value.trim(), model = $('model').value.trim();
-  if (!key) return log('Renseigne ta clé API.');
-  chrome.storage.local.set({ key, model });
+async function runManual() {
+  const { key, model } = UI.settings();
+  UI.update({ status: 'busy', msg: '' });
   log('Analyse en cours...');
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     await revealTranscript(tab.id);
     const answers = await askAI(tab, key, model, await scrapePage(tab.id));
     const { missed, hidden } = await applyAnswers(tab.id, answers, false);
-    log(`${answers.length - missed.length}/${answers.length} réponse(s) surlignée(s).`
+    const ok = answers.length - missed.length;
+    log(`${ok}/${answers.length} réponse(s) surlignée(s).`
       + (hidden.length ? '\nMasquées (ouvre l\'onglet/bloc) :\n- ' + hidden.join('\n- ') : '')
       + (missed.length ? '\nNon trouvées :\n- ' + missed.join('\n- ') : ''));
-  } catch (e) { log('Erreur : ' + e.message); }
-};
+    UI.update({ status: 'idle', msg: `${ok}/${answers.length} surlignée(s)` });
+  } catch (e) {
+    log('Erreur : ' + e.message);
+    UI.update({ status: 'error', msg: 'Erreur · voir Détails' });
+  }
+}
 
 // ---------- Mode auto : boucle complète ----------
-$('stop').onclick = () => { running = false; log('Arrêt demandé…', true); };
+function stopAuto() { running = false; log('Arrêt demandé…', true); }
 
-$('auto').onclick = async () => {
-  const key = $('key').value.trim(), model = $('model').value.trim();
-  if (!key) return log('Renseigne ta clé API.');
-  chrome.storage.local.set({ key, model });
-  const doWait = $('wait').checked;
-  const speed = Math.max(1, +$('speed').value || 1);
-  const maxQ = Math.max(1, +$('maxq').value || 60);
-  const dMin = Math.max(0, +$('dmin').value || 0);
-  const dMax = Math.max(dMin, +$('dmax').value || 0);
-  const errorRate = Math.min(1, Math.max(0, (+$('err').value || 0) / 100));
+async function runAuto() {
+  const st = UI.settings();
+  const { key, model } = st;
+  const doWait = !!st.wait;
+  const maxQ = Math.max(1, +st.maxQ || 60);
+  // Humanizer OFF : aucune erreur volontaire, aucune pause
+  const dMin = st.human ? Math.max(0, +st.dMin || 0) : 0;
+  const dMax = st.human ? Math.max(dMin, +st.dMax || 0) : 0;
+  const errorRate = st.human ? Math.min(1, Math.max(0, (+st.errRate || 0) / 100)) : 0;
   let errState = { total: 0, errors: 0, target: errorRate };
+  let checkedSum = 0, answersSum = 0, end = { status: 'idle', msg: 'Arrêté' };
+  // Avec le vrai total (indicateur de page) : progression du quiz. Sans : progression de l'étape en cours.
+  let ind = null;
+  const step = (q, phase, extra = {}) => UI.update({
+    q: ind ? ind.cur : q, total: ind ? ind.total : null, phase,
+    progress: ind ? Math.min(1, (ind.cur - 1 + phase / 4) / ind.total) : phase / 4, ...extra,
+  });
 
-  running = true; $('auto').disabled = true; $('stop').disabled = false;
+  running = true;
+  UI.update({ status: 'running', q: 0, total: null, phase: -1, waitS: 0, checked: 0, answers: 0, errors: 0, progress: 0, msg: '' });
   log('Auto démarré.');
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -388,16 +408,22 @@ $('auto').onclick = async () => {
         log(`\n── Étape ${q} ──`, true);
 
         // 1) vidéos / audio
-        const v = await playAndWaitVideos(tab.id, speed, doWait);
+        ind = await readIndicator(tab.id);
+        step(q, 0);
+        const v = await playAndWaitVideos(tab.id, doWait);
         if (v.count) log(v.stalled ? `⚠ Média non démarré — clique Play une fois à la main.` : (v.waited ? `Média terminé (${v.count}).` : `${v.count} média(s) lancé(s).`), true);
         if (!running) break;
 
         // 2) réponses
+        step(q, 1);
         log('Analyse des réponses…', true);
         await revealTranscript(tab.id);
         const answers = await askAI(tab, key, model, await scrapePage(tab.id));
+        step(q, 2);
         const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
         if (es) errState = es;
+        checkedSum += checked.length; answersSum += answers.length;
+        UI.update({ checked: checkedSum, answers: answersSum, errors: errState.errors });
         log(`${checked.length}/${answers.length} coché(es)`
           + (mistakes.length ? `, ${mistakes.length} erreur(s) volontaire(s)` : '')
           + (errorRate > 0 ? ` [cumul ${errState.errors}/${errState.total} ≈ ${Math.round(100 * errState.errors / Math.max(1, errState.total))}%]` : '')
@@ -406,33 +432,41 @@ $('auto').onclick = async () => {
         await sleep(600);
 
         // Délai « humain » aléatoire avant de valider (respecte le temps chronométré)
+        step(q, 3);
         if (dMax > 0) {
           const wait = Math.round((dMin + Math.random() * (dMax - dMin)));
           log(`Attente ${wait}s avant validation…`, true);
-          for (let s = 0; s < wait && running; s++) await sleep(1000);
+          for (let s = 0; s < wait && running; s++) { UI.update({ waitS: wait - s }); await sleep(1000); }
+          UI.update({ waitS: 0 });
           if (!running) break;
         }
 
         // 3) submit / suivant
         const before = await pageSig(tab.id);
         const nx = await clickNext(tab.id);
-        if (!nx.clicked) { log(nx.finished ? 'Fin détectée (page de résultats). ✅' : 'Aucun bouton Suivant/Valider trouvé — arrêt.', true); break; }
+        if (!nx.clicked) {
+          if (nx.finished) { log('Fin détectée (page de résultats). ✅', true); end = { status: 'done', msg: 'Terminé' }; }
+          else { log('Aucun bouton Suivant/Valider trouvé — arrêt.', true); end = { status: 'error', msg: 'Bouton Suivant introuvable' }; }
+          break;
+        }
         log(`Clic « ${nx.label} ».`, true);
-        if (nx.finished) { log('Quiz terminé. ✅', true); break; }
+        if (nx.finished) { log('Quiz terminé. ✅', true); end = { status: 'done', msg: 'Terminé' }; break; }
 
         // 4) attendre la question suivante (best-effort : on ne casse PAS la boucle si incertain)
         await waitForChange(tab.id, before);
         await sleep(400);
         errStreak = 0;
+        if (ind) UI.update({ progress: Math.min(1, ind.cur / ind.total) });
 
         // Détection d'enlisement : même page 2 fois de suite malgré le clic → on arrête
         const endSig = await pageSig(tab.id);
-        if (endSig && endSig === startSig) { if (++stuckStreak >= 2) { log('Page bloquée (pas d\'avancement) — arrêt.', true); break; } }
+        if (endSig && endSig === startSig) { if (++stuckStreak >= 2) { log('Page bloquée (pas d\'avancement) — arrêt.', true); end = { status: 'error', msg: 'Page bloquée' }; break; } }
         else stuckStreak = 0;
+        if (q === maxQ) end = { status: 'done', msg: `Max ${maxQ} atteint` };
       } catch (e) {
         // Une étape qui plante (ex: page pas prête) ne tue plus la boucle
         log('⚠ ' + e.message + ' — on réessaie…', true);
-        if (++errStreak >= 3) { log('Trop d\'erreurs de suite — arrêt.', true); break; }
+        if (++errStreak >= 3) { log('Trop d\'erreurs de suite — arrêt.', true); end = { status: 'error', msg: 'Erreur · voir Détails' }; break; }
         await sleep(1500);
         q--; // retente la même étape
       }
@@ -440,7 +474,11 @@ $('auto').onclick = async () => {
     if (running) log('\nBoucle terminée.', true);
   } catch (e) {
     log('Erreur : ' + e.message, true);
+    end = { status: 'error', msg: 'Erreur · voir Détails' };
   } finally {
-    running = false; $('auto').disabled = false; $('stop').disabled = true;
+    running = false;
+    UI.update({ ...end, waitS: 0, ...(end.status === 'done' ? { progress: 1 } : {}) });
   }
-};
+}
+
+UI.on({ manual: runManual, auto: runAuto, stop: stopAuto });
