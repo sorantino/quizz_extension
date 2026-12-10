@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Quiz Helper",
-  "version": "1.1",
-  "description": "Analyse la page de QCM active et surligne les réponses proposées par un modèle IA.",
+  "version": "2.0",
+  "description": "Auto-quiz : lance les vidéos, attend la fin, coche les bonnes réponses via l'IA/transcript, submit et boucle. Mode surlignage manuel aussi.",
   "permissions": ["scripting", "storage", "sidePanel"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
