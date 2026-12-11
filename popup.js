@@ -113,6 +113,30 @@ async function revealTabs(tabId) {
   } catch { return 0; }
 }
 
+// ---------- 1quater. Fermer une modale (ex: pop-up transcript) avant de cocher/soumettre ----------
+async function closeOverlays(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        // Ferme uniquement les boutons de fermeture SITUÉS DANS une modale (jamais le X de l'exercice)
+        const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],.modal')].filter(d => d.checkVisibility?.());
+        for (const d of dialogs) {
+          const btn = [...d.querySelectorAll('button,[role=button]')].find(b => {
+            const al = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.className || '');
+            return /fermer|close|pop-in/i.test(al);
+          });
+          if (btn) { try { btn.click(); } catch {} }
+        }
+        // Fallback : touche Échap (ferme la plupart des pop-ups)
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      },
+    });
+    await sleep(400);
+  } catch {}
+}
+
 async function askAI(tab, key, model, { text, imgSrcs }) {
   const images = [];
   for (const [i, src] of imgSrcs.entries()) {
@@ -144,7 +168,7 @@ async function askAI(tab, key, model, { text, imgSrcs }) {
       messages: [
         {
           role: 'system',
-          content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Donne UNE réponse pour CHAQUE question visible, dans l\'ordre d\'affichage (question 1, 2, 3...), même si une case est déjà cochée ou si la question semble déjà répondue. S\'il y a 5 questions, renvoie exactement 5 réponses, une par question. Il peut y avoir PLUSIEURS questions numérotées sur la même page (ex: 19, 20, 21...) : réponds à TOUTES, y compris celles hors de la capture (sers-toi du texte fourni). Si une question autorise PLUSIEURS bonnes réponses (cases à cocher), donne toutes ses bonnes réponses. PLUSIEURS TEXTES : il peut y avoir plusieurs textes/onglets (Texte 1, Texte 2...) ; la bonne réponse peut dépendre d\'un AUTRE texte que celui affiché à l\'écran — sers-toi de TOUS les textes fournis (y compris ceux marqués comme contenu masqué/autre onglet). CAS TEXTE À TROUS : si un texte (gauche) contient des blancs numérotés comme ___(1), ___(2)... et que le panneau de droite demande UN seul blanc à la fois (identifié par son numéro entre parenthèses, ex "(2)"), réponds UNIQUEMENT pour le blanc actuellement affiché à droite, en déduisant le bon mot d\'après le texte de gauche ; renvoie alors un tableau d\'une seule réponse. Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Rien d\'autre.',
+          content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Donne UNE réponse pour CHAQUE question visible, dans l\'ordre d\'affichage (question 1, 2, 3...), même si une case est déjà cochée ou si la question semble déjà répondue. S\'il y a 5 questions, renvoie exactement 5 réponses, une par question. Il peut y avoir PLUSIEURS questions numérotées sur la même page (ex: 19, 20, 21...) : réponds à TOUTES, y compris celles hors de la capture (sers-toi du texte fourni). Si une question autorise PLUSIEURS bonnes réponses (cases à cocher), donne toutes ses bonnes réponses. PLUSIEURS TEXTES : il peut y avoir plusieurs textes/onglets (Texte 1, Texte 2...) ; la bonne réponse peut dépendre d\'un AUTRE texte que celui affiché à l\'écran — sers-toi de TOUS les textes fournis (y compris ceux marqués comme contenu masqué/autre onglet). CAS TEXTE À TROUS : si un texte (gauche) contient des blancs numérotés comme ___(1), ___(2)... et que le panneau de droite demande UN seul blanc à la fois (identifié par son numéro entre parenthèses, ex "(2)"), réponds UNIQUEMENT pour le blanc actuellement affiché à droite, en déduisant le bon mot d\'après le texte de gauche ; renvoie alors un tableau d\'une seule réponse. CAS ÉCOUTE/PHOTO (type TOEIC Part 1/2) : si les choix de réponse sur les cartes ne sont QUE des lettres (A, B, C, D) sans texte visible, et que les phrases A-D figurent uniquement dans le transcript/l\'audio, alors renvoie la LETTRE de la bonne réponse (ex: "C") pour CHAQUE question, dans l\'ordre (une lettre par photo/question). Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Rien d\'autre.',
         },
         { role: 'user', content: userContent },
       ],
@@ -467,6 +491,7 @@ async function runAuto() {
         await revealTranscript(tab.id);
         await revealTabs(tab.id);
         const answers = await askAI(tab, key, model, await scrapePage(tab.id));
+        await closeOverlays(tab.id); // ferme la pop-up transcript avant de cocher/soumettre
         step(q, 2);
         const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
         if (es) errState = es;
