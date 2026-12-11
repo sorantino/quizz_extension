@@ -48,23 +48,68 @@ async function revealTranscript(tabId) {
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId },
       func: () => {
-        const re = /(voir le transcript|transcript|transcription|afficher le texte|voir le texte)/i;
-        let clicked = 0;
-        // Sélecteur exact du lecteur global-exam en priorité
-        for (const b of document.querySelectorAll('[data-testid="transcript-toggle"]')) {
-          if (b.checkVisibility?.()) { try { b.click(); clicked++; } catch {} }
+        const showRe = /(voir|afficher|show|lire|open).{0,20}(transcript|transcription|texte)|^transcript/i;
+        const hideRe = /(masquer|cacher|hide|fermer|close)/i;
+        // 1) Bouton dédié (global-exam) : UN seul clic, et seulement s'il est fermé
+        const toggle = document.querySelector('[data-testid="transcript-toggle"]');
+        if (toggle && toggle.checkVisibility?.()) {
+          if (hideRe.test((toggle.innerText || '').trim())) return 0; // déjà ouvert
+          try { toggle.click(); return 1; } catch { return 0; }
         }
-        for (const b of document.querySelectorAll('button, a, [role=button], span, div')) {
+        // 2) Fallback texte : premier candidat seulement (jamais le <span> interne après coup)
+        for (const b of document.querySelectorAll('button, a, [role=button]')) {
           const t = (b.innerText || b.textContent || '').trim();
-          if (t.length < 60 && re.test(t) && b.checkVisibility?.()) {
-            try { b.click(); clicked++; } catch {}
+          if (t.length < 60 && showRe.test(t) && !hideRe.test(t) && b.checkVisibility?.()) {
+            try { b.click(); return 1; } catch {}
           }
         }
-        return clicked;
+        return 0;
       },
     });
-    if (result) await sleep(800); // laisse le transcript se charger dans le DOM
+    if (result) {
+      // Attendre que le transcript soit RÉELLEMENT chargé : on patiente tant que le texte grandit
+      let last = 0, stable = 0;
+      for (let i = 0; i < 12; i++) {
+        await sleep(400);
+        let len = 0;
+        try {
+          const [{ result: l }] = await chrome.scripting.executeScript({ target: { tabId }, func: () => (document.body.innerText || '').length });
+          len = l || 0;
+        } catch {}
+        if (len > last) { last = len; stable = 0; } else if (++stable >= 2) break;
+      }
+    }
     return result;
+  } catch { return 0; }
+}
+
+// ---------- 1ter. Révéler tous les onglets de texte (Texte 1 / Texte 2…) pour les charger dans le DOM ----------
+async function revealTabs(tabId) {
+  try {
+    const [{ result: n }] = await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+      let tabs = [...document.querySelectorAll('[role="tab"]')].filter(t => t.checkVisibility?.());
+      if (!tabs.length) {
+        const re = /^(texte|text|passage|document|doc|onglet)\s*\d+$/i;
+        tabs = [...document.querySelectorAll('button, a, [role=button]')]
+          .filter(b => re.test((b.innerText || b.textContent || '').trim()) && b.checkVisibility?.());
+      }
+      return tabs.length;
+    }});
+    if (!n || n < 2) return n || 0; // 0 ou 1 onglet : rien à faire
+    // Clique chaque onglet (force le rendu), puis revient au premier
+    for (let i = 0; i <= n; i++) {
+      await chrome.scripting.executeScript({ target: { tabId }, args: [i % n], func: idx => {
+        let tabs = [...document.querySelectorAll('[role="tab"]')].filter(t => t.checkVisibility?.());
+        if (!tabs.length) {
+          const re = /^(texte|text|passage|document|doc|onglet)\s*\d+$/i;
+          tabs = [...document.querySelectorAll('button, a, [role=button]')]
+            .filter(b => re.test((b.innerText || b.textContent || '').trim()) && b.checkVisibility?.());
+        }
+        tabs[idx]?.click();
+      }});
+      await sleep(350);
+    }
+    return n;
   } catch { return 0; }
 }
 
@@ -99,7 +144,7 @@ async function askAI(tab, key, model, { text, imgSrcs }) {
       messages: [
         {
           role: 'system',
-          content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Donne UNE réponse pour CHAQUE question visible, dans l\'ordre d\'affichage (question 1, 2, 3...), même si une case est déjà cochée ou si la question semble déjà répondue. S\'il y a 5 questions, renvoie exactement 5 réponses, une par question. Il peut y avoir PLUSIEURS questions numérotées sur la même page (ex: 19, 20, 21...) : réponds à TOUTES, y compris celles hors de la capture (sers-toi du texte fourni). Si une question autorise PLUSIEURS bonnes réponses (cases à cocher), donne toutes ses bonnes réponses. CAS TEXTE À TROUS : si un texte (gauche) contient des blancs numérotés comme ___(1), ___(2)... et que le panneau de droite demande UN seul blanc à la fois (identifié par son numéro entre parenthèses, ex "(2)"), réponds UNIQUEMENT pour le blanc actuellement affiché à droite, en déduisant le bon mot d\'après le texte de gauche ; renvoie alors un tableau d\'une seule réponse. Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Rien d\'autre.',
+          content: 'Tu reçois le texte et une capture d\'une page de QCM/quiz. Réponds uniquement par un tableau JSON contenant le texte de chaque bonne réponse, recopié exactement tel qu\'il est écrit sur la page (pas la lettre seule si le texte existe). Donne UNE réponse pour CHAQUE question visible, dans l\'ordre d\'affichage (question 1, 2, 3...), même si une case est déjà cochée ou si la question semble déjà répondue. S\'il y a 5 questions, renvoie exactement 5 réponses, une par question. Il peut y avoir PLUSIEURS questions numérotées sur la même page (ex: 19, 20, 21...) : réponds à TOUTES, y compris celles hors de la capture (sers-toi du texte fourni). Si une question autorise PLUSIEURS bonnes réponses (cases à cocher), donne toutes ses bonnes réponses. PLUSIEURS TEXTES : il peut y avoir plusieurs textes/onglets (Texte 1, Texte 2...) ; la bonne réponse peut dépendre d\'un AUTRE texte que celui affiché à l\'écran — sers-toi de TOUS les textes fournis (y compris ceux marqués comme contenu masqué/autre onglet). CAS TEXTE À TROUS : si un texte (gauche) contient des blancs numérotés comme ___(1), ___(2)... et que le panneau de droite demande UN seul blanc à la fois (identifié par son numéro entre parenthèses, ex "(2)"), réponds UNIQUEMENT pour le blanc actuellement affiché à droite, en déduisant le bon mot d\'après le texte de gauche ; renvoie alors un tableau d\'une seule réponse. Les images de la page sont fournies une par une avec leur numéro, et leur position est marquée [IMAGE n] dans le texte. Si une bonne réponse est une image, mets "IMAGE n". Exemple : ["Paris", "IMAGE 3"]. Rien d\'autre.',
         },
         { role: 'user', content: userContent },
       ],
@@ -362,6 +407,7 @@ async function runManual() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     await revealTranscript(tab.id);
+    await revealTabs(tab.id);
     const answers = await askAI(tab, key, model, await scrapePage(tab.id));
     const { missed, hidden } = await applyAnswers(tab.id, answers, false);
     const ok = answers.length - missed.length;
@@ -404,6 +450,7 @@ async function runAuto() {
     let errStreak = 0, stuckStreak = 0;
     for (let q = 1; q <= maxQ && running; q++) {
       const startSig = await pageSig(tab.id);
+      const errSnap = { total: errState.total, errors: errState.errors, target: errState.target };
       try {
         log(`\n── Étape ${q} ──`, true);
 
@@ -418,6 +465,7 @@ async function runAuto() {
         step(q, 1);
         log('Analyse des réponses…', true);
         await revealTranscript(tab.id);
+        await revealTabs(tab.id);
         const answers = await askAI(tab, key, model, await scrapePage(tab.id));
         step(q, 2);
         const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
@@ -466,6 +514,7 @@ async function runAuto() {
       } catch (e) {
         // Une étape qui plante (ex: page pas prête) ne tue plus la boucle
         log('⚠ ' + e.message + ' — on réessaie…', true);
+        errState = errSnap; // ne pas recompter la question dans le quota d'erreurs au retry
         if (++errStreak >= 3) { log('Trop d\'erreurs de suite — arrêt.', true); end = { status: 'error', msg: 'Erreur · voir Détails' }; break; }
         await sleep(1500);
         q--; // retente la même étape
