@@ -137,6 +137,46 @@ async function closeOverlays(tabId) {
   } catch {}
 }
 
+// ---------- 1quinquies. Écoute/photo : convertir les réponses (phrase OU lettre) en LETTRE à cocher ----------
+// Utilise le transcript (format "1." puis "A. phrase", "B. phrase"...) pour mapper phrase -> lettre.
+async function resolveLetterAnswers(tabId, answers) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [answers],
+      func: (answers) => {
+        const norm = s => (s || '').toLowerCase().replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim();
+        // Groupes de radios dont le label n'est QU'une lettre A/B/C/D ?
+        const groups = {};
+        for (const inp of document.querySelectorAll('input[type=radio]')) {
+          const lab = (inp.id && document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)) || inp.closest('label');
+          const t = norm(lab ? lab.textContent : '');
+          if (/^[a-d]$/.test(t)) (groups[inp.name || '_'] = groups[inp.name || '_'] || []).push(t);
+        }
+        const names = Object.keys(groups);
+        const letterOnly = names.length > 0 && names.every(n => groups[n].length >= 2);
+        if (!letterOnly) return null; // pas ce type : ne rien changer
+
+        // Parse le transcript : blocs "N." suivis de "A. ...", "B. ..."
+        const lines = (document.body.innerText || '').split('\n').map(l => l.trim()).filter(Boolean);
+        const qs = []; let cur = null;
+        for (const l of lines) {
+          if (/^\d+[.)]?$/.test(l)) { cur = {}; qs.push(cur); continue; }
+          const m = l.match(/^([A-Da-d])[.)]\s*(.+)$/);
+          if (m && cur) cur[m[1].toUpperCase()] = norm(m[2]);
+        }
+        const findIn = (q, a) => { if (!q) return null; for (const L of ['A', 'B', 'C', 'D']) { const s = q[L]; if (s && (s === a || s.includes(a) || a.includes(s))) return L; } return null; };
+        return answers.map((raw, idx) => {
+          const a = norm(raw);
+          const lm = a.match(/^([a-d])[).\s]?$/); if (lm) return lm[1].toUpperCase(); // déjà une lettre
+          return findIn(qs[idx], a) || (() => { for (const q of qs) { const r = findIn(q, a); if (r) return r; } return null; })() || raw;
+        });
+      },
+    });
+    return result || answers;
+  } catch { return answers; }
+}
+
 async function askAI(tab, key, model, { text, imgSrcs }) {
   const images = [];
   for (const [i, src] of imgSrcs.entries()) {
@@ -205,6 +245,9 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
         inp.focus?.();
         if (!inp.checked) {
           inp.click();
+          // Radios custom (input sr-only + label stylé) : si le clic input ne prend pas, clique le label
+          if (!inp.checked && inp.id) { document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)?.click(); }
+          if (!inp.checked) inp.closest('label')?.click();
           inp.dispatchEvent(new Event('input', { bubbles: true }));
           inp.dispatchEvent(new Event('change', { bubbles: true }));
         }
@@ -293,14 +336,23 @@ async function playAndWaitVideos(tabId, doWait) {
       // b) Lecteur custom (global-exam) : bouton play + <progress>
       const customBtns = [...document.querySelectorAll('[data-testid="media-play"]')];
 
-      // Mute du lecteur custom si possible (le bouton volume dit "Couper le son" quand le son est actif)
-      for (const vb of document.querySelectorAll('[data-testid="media-volume"]')) {
-        if (/couper le son/i.test(vb.getAttribute('aria-label') || '')) { try { vb.click(); } catch {} }
+      const napms = ms => new Promise(r => setTimeout(r, ms));
+      const volBtn = () => document.querySelector('[data-testid="media-volume"]');
+      const soundOn = () => /couper le son/i.test(volBtn()?.getAttribute('aria-label') || ''); // "Couper le son" = son actif
+
+      // Mute du lecteur custom AVANT de lancer : clique, attend que l'état s'applique, re-vérifie
+      if (volBtn() && soundOn()) {
+        try { volBtn().click(); } catch {}
+        await napms(300);
+        if (soundOn()) { try { volBtn().click(); } catch {} await napms(250); } // 2e essai si pas pris
       }
-      // Démarrage natif
-      for (const v of native) { try { v.muted = true; await v.play(); } catch {} }
+      // Démarrage natif (coupe le son à la source)
+      for (const v of native) { try { v.muted = true; v.volume = 0; await v.play(); } catch {} }
       // Démarrage custom
       for (const b of customBtns) { if (b.getAttribute('data-playing') !== 'true') { try { b.click(); } catch {} } }
+      // Re-mute après le démarrage : certains lecteurs réactivent le son en lançant la lecture
+      await napms(200);
+      if (volBtn() && soundOn()) { try { volBtn().click(); } catch {} }
 
       const total = native.length + customBtns.length;
       if (!total) return { count: 0, waited: false, stalled: false };
@@ -490,7 +542,8 @@ async function runAuto() {
         log('Analyse des réponses…', true);
         await revealTranscript(tab.id);
         await revealTabs(tab.id);
-        const answers = await askAI(tab, key, model, await scrapePage(tab.id));
+        let answers = await askAI(tab, key, model, await scrapePage(tab.id));
+        answers = await resolveLetterAnswers(tab.id, answers); // écoute/photo : phrase -> lettre via transcript
         await closeOverlays(tab.id); // ferme la pop-up transcript avant de cocher/soumettre
         step(q, 2);
         const { missed, checked, mistakes, errState: es } = await applyAnswers(tab.id, answers, true, errState);
