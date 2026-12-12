@@ -67,10 +67,11 @@ Il faut une clé API pour que l'IA puisse lire les questions.
 |---|---|---|
 | **Google Gemini** (recommandé, palier gratuit) | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `gemini-3.5-flash-lite` (par défaut), `gemini-flash-latest`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash` |
 | **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | `gpt-4o-mini`, `gpt-4o`, `gpt-4.1-mini`, `gpt-4.1` |
+| **DeepSeek** | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) | `deepseek-flash` (lit les images), `deepseek-v4-pro` (texte seul : ni capture ni images) |
 
 1. Ouvre les **Réglages** avec l'icône ⚙ en haut à droite du panneau.
 2. Colle ta clé dans **Clé API**.
-3. Choisis le **Modèle**. Le fournisseur est déduit du nom : un modèle qui commence par `gemini` utilise Google, tous les autres utilisent OpenAI. La clé doit donc correspondre au modèle choisi.
+3. Choisis le **Modèle**. Le fournisseur est déduit du nom : un modèle qui commence par `gemini` utilise Google, par `deepseek` utilise DeepSeek, tous les autres utilisent OpenAI. La clé doit donc correspondre au modèle choisi.
 
 Si tu appuies sur le gros bouton sans clé, la pastille affiche « Clé API manquante » et les Réglages s'ouvrent tout seuls.
 
