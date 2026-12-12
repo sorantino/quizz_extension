@@ -233,7 +233,8 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
     args: [answers, doClick, errState],
-    func: (answers, doClick, errState) => {
+    func: async (answers, doClick, errState) => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
       document.querySelectorAll('.qh-hl').forEach(e => { e.classList.remove('qh-hl'); e.style.background = e.style.outline = ''; });
       const norm = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const els = [...document.body.querySelectorAll('*:not(script):not(style)')];
@@ -241,16 +242,22 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
       // Régulateur d'erreurs « sur la leçon » : garde le ratio errors/total proche de la cible, réparti + aléatoire
       const es = { total: errState.total || 0, errors: errState.errors || 0, target: errState.target || 0 };
 
-      const tick = inp => {
+      // Coche en SCROLLANT d'abord la question dans la vue (sinon les radios sr-only hors écran
+      // reçoivent le clic mais GlobalExam n'enregistre pas la sélection → « Pas de réponse »).
+      const tick = async inp => {
+        const lab = (inp.id && document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)) || inp.closest('label');
+        try { (lab || inp).scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+        await sleep(220);
         inp.focus?.();
         if (!inp.checked) {
           inp.click();
           // Radios custom (input sr-only + label stylé) : si le clic input ne prend pas, clique le label
-          if (!inp.checked && inp.id) { document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)?.click(); }
+          if (!inp.checked && lab) lab.click();
           if (!inp.checked) inp.closest('label')?.click();
           inp.dispatchEvent(new Event('input', { bubbles: true }));
           inp.dispatchEvent(new Event('change', { bubbles: true }));
         }
+        await sleep(130);
       };
       // Texte du label associé à un input radio/checkbox
       const labelOf = inp => {
@@ -285,7 +292,7 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
           const imgEl = document.querySelector(`[data-qh-img="${img[1]}"]`);
           let inp = null, p = imgEl;
           for (let k = 0; k < 6 && p; k++) { inp = p.querySelector?.('input[type=radio],input[type=checkbox]'); if (inp) break; p = p.parentElement; }
-          if (inp) { tick(inp); checked.push(raw); }
+          if (inp) { await tick(inp); checked.push(raw); }
           else if (imgEl) { (imgEl.closest('label,button,li,[role=radio]') || imgEl).click(); checked.push(raw); }
           else missed.push(raw);
           continue;
@@ -307,13 +314,13 @@ async function applyAnswers(tabId, answers, doClick, errState = { total: 0, erro
               if (others.length) { pick = others[Math.floor(Math.random() * others.length)]; mistakes.push(raw); es.errors++; }
             }
           }
-          usedGroups.add(gk); tick(pick.i); checked.push(raw); continue;
+          usedGroups.add(gk); await tick(pick.i); checked.push(raw); continue;
         }
 
         // Cases à cocher (plusieurs bonnes réponses possibles)
         let cc = boxes.filter(r => r.t === a);
         if (!cc.length) cc = boxes.filter(r => r.t.includes(a) && r.t.length < a.length * 2 + 10);
-        if (cc.length) { cc.forEach(r => tick(r.i)); checked.push(raw); continue; }
+        if (cc.length) { for (const r of cc) await tick(r.i); checked.push(raw); continue; }
 
         // QCM sans input (div/li cliquables)
         if (hits.length) { const e = hits[0]; (e.closest('label,button,[role=radio],[role=checkbox],[role=button],li,a') || e).click(); checked.push(raw); continue; }
