@@ -178,8 +178,11 @@ async function resolveLetterAnswers(tabId, answers) {
 }
 
 async function askAI(tab, key, model, { text, imgSrcs }) {
+  // DeepSeek : API compatible OpenAI. Seul deepseek-flash lit les images ; les autres (deepseek-v4-pro) sont en texte seul
+  const deepseek = model.startsWith('deepseek');
+  const textOnly = deepseek && !model.includes('flash');
   const images = [];
-  for (const [i, src] of imgSrcs.entries()) {
+  for (const [i, src] of textOnly ? [] : imgSrcs.entries()) {
     try {
       const b = await (await fetch(src, { credentials: 'include' })).blob();
       if (!['image/png', 'image/jpeg', 'image/webp'].includes(b.type)) continue;
@@ -189,17 +192,21 @@ async function askAI(tab, key, model, { text, imgSrcs }) {
   }
   // Screenshot résilient : la page peut ne pas être prête juste après une navigation
   let shot = null;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 3 && !textOnly; i++) {
     try { shot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 70 }); break; }
     catch { await sleep(500); }
   }
 
   const url = model.startsWith('gemini')
     ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-    : 'https://api.openai.com/v1/chat/completions';
-  const userContent = [{ type: 'text', text: 'Texte de la page :\n' + text }];
+    : deepseek
+      ? 'https://api.deepseek.com/chat/completions'
+      : 'https://api.openai.com/v1/chat/completions';
+  const userContent = textOnly
+    ? 'Texte de la page (aucune capture ni image disponible, base-toi uniquement sur ce texte) :\n' + text
+    : [{ type: 'text', text: 'Texte de la page :\n' + text }];
   if (shot) userContent.push({ type: 'text', text: 'Capture de la partie visible :' }, { type: 'image_url', image_url: { url: shot } });
-  userContent.push(...images);
+  if (!textOnly) userContent.push(...images);
   const req = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },

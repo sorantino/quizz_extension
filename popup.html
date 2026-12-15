@@ -100,7 +100,7 @@
     <div class="sh-h"><b>Réglages</b>
       <button data-close aria-label="Fermer"><svg class="i" viewBox="0 0 24 24" style="--is:14px"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
     <p class="set-lock">Réglages verrouillés pendant l’exécution.</p>
-    <label class="sh-f"><span>Clé API</span><input id="key" type="password" autocomplete="off" placeholder="OpenAI ou Gemini"></label>
+    <label class="sh-f"><span>Clé API</span><input id="key" type="password" autocomplete="off" placeholder="Gemini, OpenAI ou DeepSeek"></label>
     <label class="sh-f"><span>Modèle</span>
       <input id="model" type="text" list="models" placeholder="gemini-3.5-flash-lite">
       <datalist id="models">
@@ -113,6 +113,8 @@
         <option value="gpt-4o"></option>
         <option value="gpt-4.1-mini"></option>
         <option value="gpt-4.1"></option>
+        <option value="deepseek-flash"></option>
+        <option value="deepseek-v4-pro"></option>
       </datalist>
     </label>
     <div class="sh-f"><span>Attendre la fin des vidéos</span><button class="tog" id="wait" role="switch" aria-checked="true" aria-label="Attendre la fin des vidéos"></button></div>
