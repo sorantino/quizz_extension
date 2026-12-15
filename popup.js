@@ -555,11 +555,24 @@ async function checkScreen(tabId) {
         const isResultUrl = /\/result(?:s)?(?:[/?#]|$)/i.test(location.pathname);
         const hasGrade = !!document.querySelector('[data-testid="your-grade"]')?.checkVisibility?.();
         const isFinished = isResultUrl || hasGrade || (activeInputs.length === 0 && finishedWords.test(document.body.innerText || ''));
-        return { started: false, startLabel: null, isFinished };
+        if (isFinished) {
+          const nextActBtn = [...document.querySelectorAll('button, a, [role=button]')].find(b => {
+            if (b.disabled || b.getAttribute('aria-disabled') === 'true' || !b.checkVisibility?.()) return false;
+            const t = (b.innerText || b.getAttribute('aria-label') || '').trim();
+            return /\b(activité suivante|exercice suivant|next activity|continuer le parcours|module suivant)\b/i.test(t);
+          });
+          if (nextActBtn) {
+            const label = (nextActBtn.innerText || nextActBtn.getAttribute('aria-label') || 'Activité suivante').trim();
+            nextActBtn.scrollIntoView({ block: 'center' });
+            nextActBtn.click();
+            return { started: false, nextActivity: true, startLabel: label, isFinished: false };
+          }
+        }
+        return { started: false, nextActivity: false, startLabel: null, isFinished };
       },
     });
-    return result || { started: false, startLabel: null, isFinished: false };
-  } catch { return { started: false, startLabel: null, isFinished: false }; }
+    return result || { started: false, nextActivity: false, startLabel: null, isFinished: false };
+  } catch { return { started: false, nextActivity: false, startLabel: null, isFinished: false }; }
 }
 
 async function clickNext(tabId) {
@@ -701,8 +714,13 @@ async function runAuto() {
       const startSig = await pageSig(tab.id);
       const errSnap = { total: errState.total, errors: errState.errors, target: errState.target };
       try {
-        // 0) Écran Consignes ("Démarrer") ou page de résultats déjà terminée : éviter média/IA inutiles
+        // 0) Écran Consignes ("Démarrer"), "Activité suivante" sur résultats, ou fin définitive
         const scr = await checkScreen(tab.id);
+        if (scr.nextActivity) {
+          log(`Page de résultats — clic « ${scr.startLabel} ».`, true);
+          await waitForChange(tab.id, startSig);
+          continue;
+        }
         if (scr.isFinished) { log('Fin détectée (page de résultats). ✅', true); end = { status: 'done', msg: 'Terminé' }; break; }
         if (scr.started && startTries < 3) {
           startTries++;
